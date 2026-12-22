@@ -94,7 +94,7 @@ private fun cats(app: AppState) = listOfNotNull(
     Cat("wellbeing", Sym.Wellbeing, "Wellbeing", "Watch time and break reminders"),
     Cat("data", Sym.Database, "Your data", "History, import and export, TubeHaus server"),
     // the computer's own: only where TubeHaus has a tray icon (Windows)
-    if (app.platform.hasTray) Cat("system", Sym.Tune, "System", if (app.platform.canAutostart) "Start with Windows, the tray, Discord Rich Presence" else "The tray, Discord Rich Presence")
+    if (app.platform.hasTray) Cat("system", Sym.Tune, "System", if (app.platform.canAutostart) "Start with Windows, the tray, new video notifications" else "The tray, new video notifications")
     else if (app.platform.canStayOnTop) Cat("system", Sym.Tune, "System", "Always on top") else null,
     Cat("about", Sym.Info, "About", "Version, updates, source code"),
 )
@@ -925,7 +925,7 @@ private fun SettingsRows(
         if (app.platform.hasTray) r.row("system", tr("New video notifications") + " notification upload subscriptions alert tray") {
             Toggle(tr("New video notifications"), tr("While TubeHaus is in the tray or in the background, a notification when a channel you follow uploads"), s.uploadAlerts) { b -> set { it.copy(uploadAlerts = b) } }
         }
-        if (app.platform.hasTray) r.row("system", tr("Discord Rich Presence") + " discord rpc activity game status watch listen playing") {
+        if (System.getProperty("os.name").startsWith("Windows")) r.row("system", tr("Discord Rich Presence") + " discord rpc activity game status watch listen playing") {
             Toggle(tr("Discord Rich Presence"), tr("Share what you're watching or listening to with Discord"), s.discordRpc) { b -> set { it.copy(discordRpc = b) } }
         }
         if (app.platform.canStayOnTop) r.row("system", tr("Always on top") + " window top over pin float") {
