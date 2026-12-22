@@ -15,10 +15,13 @@ import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -31,6 +34,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import kotlin.math.abs
 
 private const val DISCORD_TEXT_LIMIT = 128
 private const val TYPE_LISTENING = 2
@@ -43,6 +47,8 @@ internal data class DiscordActivity(
     val details: String,
     val state: String,
     val largeImage: String,
+    val startSec: Long? = null,
+    val endSec: Long? = null,
 )
 
 internal fun discordActivity(
@@ -50,6 +56,8 @@ internal fun discordActivity(
     video: Video?,
     song: Song?,
     details: Details?,
+    previous: DiscordActivity? = null,
+    nowMs: Long = System.currentTimeMillis(),
 ): DiscordActivity? {
     if (video == null && song == null) return null
     val title = song?.title ?: details?.title?.ifEmpty { null } ?: video?.title.orEmpty()
@@ -57,11 +65,42 @@ internal fun discordActivity(
     val state = listOfNotNull(by.ifEmpty { null }, if (player.playing) null else "Paused")
         .joinToString(" • ").limitDiscordText()
     val thumbnail = song?.art?.ifEmpty { null } ?: video?.thumbHigh.orEmpty()
+    val type = if (song == null) TYPE_WATCHING else TYPE_LISTENING
+    val cleanTitle = title.limitDiscordText()
+
+    val validDuration = player.durationMs.takeIf { it > 0L }
+    val (startSec, endSec) = if (player.playing && !player.buffering && validDuration != null) {
+        val pos = player.positionMs.coerceIn(0L, validDuration)
+        val speed = player.speed.takeIf { it > 0f } ?: 1f
+        val calculatedStart = (nowMs - (pos / speed).toLong()) / 1000L
+        val calculatedEnd = calculatedStart + (validDuration / speed / 1000f).toLong()
+
+        val sameContext = previous != null &&
+            previous.type == type &&
+            previous.details == cleanTitle &&
+            previous.state == state &&
+            previous.startSec != null &&
+            previous.endSec != null
+
+        if (sameContext &&
+            abs(calculatedStart - previous.startSec) <= 2L &&
+            abs(calculatedEnd - previous.endSec) <= 2L
+        ) {
+            previous.startSec to previous.endSec
+        } else {
+            calculatedStart to calculatedEnd
+        }
+    } else {
+        null to null
+    }
+
     return DiscordActivity(
-        if (song == null) TYPE_WATCHING else TYPE_LISTENING,
-        title.limitDiscordText(),
-        state,
-        thumbnail
+        type = type,
+        details = cleanTitle,
+        state = state,
+        largeImage = thumbnail,
+        startSec = startSec,
+        endSec = endSec,
     )
 }
 
@@ -76,17 +115,38 @@ private fun String.limitDiscordText(): String =
 class DiscordPresence(private val app: AppState) {
     private val ipc = DiscordIpc()
     private var lastErrorAt = 0L
+    private var presenceJob: Job? = null
 
     fun start() {
         if (!System.getProperty("os.name").startsWith("Windows")) return
 
+        app.scope.launch {
+            app.store.settings.state
+                .map { it.discordRpc }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    presenceJob?.cancelAndJoin()
+                    presenceJob = null
+                    if (enabled) {
+                        presenceJob = app.scope.launch { publishPresence() }
+                    } else {
+                        withContext(NonCancellable + Dispatchers.IO) { ipc.close() }
+                    }
+                }
+        }
+    }
+
+    private suspend fun publishPresence() {
         val playback = app.playback
+        var lastActivity: DiscordActivity? = null
         val current = combine(
             app.player.state,
             snapshotFlow { PlaybackSnapshot(playback.video, playback.song, playback.details) },
         ) { player, now ->
-            discordActivity(player, now.video, now.song, now.details)
+            discordActivity(player, now.video, now.song, now.details, previous = lastActivity)
+                .also { lastActivity = it }
         }.distinctUntilChanged()
+
         val retry = flow {
             while (true) {
                 emit(Unit)
@@ -94,24 +154,22 @@ class DiscordPresence(private val app: AppState) {
             }
         }
 
-        app.scope.launch {
-            try {
-                combine(current, retry) { activity, _ -> activity }.collect { activity ->
-                    withContext(Dispatchers.IO) {
-                        try {
-                            ipc.update(DISCORD_CLIENT_ID, activity)
-                        } catch (e: Exception) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastErrorAt >= ERROR_LOG_INTERVAL_MS) {
-                                System.err.println("Discord presence: ${e.message ?: e.javaClass.simpleName}; will retry")
-                                lastErrorAt = now
-                            }
+        try {
+            combine(current, retry) { activity, _ -> activity }.collect { activity ->
+                withContext(Dispatchers.IO) {
+                    try {
+                        ipc.update(DISCORD_CLIENT_ID, activity)
+                    } catch (e: Exception) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastErrorAt >= ERROR_LOG_INTERVAL_MS) {
+                            System.err.println("Discord presence: ${e.message ?: e.javaClass.simpleName}; will retry")
+                            lastErrorAt = now
                         }
                     }
                 }
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) { ipc.close() }
             }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { ipc.close() }
         }
     }
 
@@ -210,6 +268,12 @@ private class DiscordIpc {
                     put("type", it.type)
                     put("details", it.details)
                     if (it.state.isNotEmpty()) put("state", it.state)
+                    if (it.startSec != null && it.endSec != null) {
+                        put("timestamps", buildJsonObject {
+                            put("start", it.startSec)
+                            put("end", it.endSec)
+                        })
+                    }
                     put("assets", buildJsonObject {
                         if (it.largeImage.isNotEmpty()) put("large_image", it.largeImage)
                     })

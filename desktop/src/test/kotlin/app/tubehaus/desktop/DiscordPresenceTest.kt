@@ -3,12 +3,18 @@ package app.tubehaus.desktop
 import app.tubehaus.engine.Details
 import app.tubehaus.engine.Song
 import app.tubehaus.engine.Video
+import app.tubehaus.data.Settings
 import app.tubehaus.ui.PlayerState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class DiscordPresenceTest {
+    @Test
+    fun discordRpcDefaultsOff() {
+        assertEquals(false, Settings().discordRpc)
+    }
+
     @Test
     fun watchingVideoUsesResolvedTitleAndChannel() {
         val activity = discordActivity(
