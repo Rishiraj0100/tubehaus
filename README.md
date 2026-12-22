@@ -60,6 +60,10 @@ devices and the web version (optional).
   - Android: background play with notification controls, picture-in-picture, opens YouTube links.
   - Windows, macOS and Linux: mpv with GPU decoding, the same controls as on the phone plus a
     volume bar, keyboard shortcuts (space/K, arrows, J/L, F, M) and the mouse wheel for Shorts.
+- **Discord Rich Presence on Windows** — shows “Watching TubeHaus” with the video title and channel,
+  or “Listening to TubeHaus” with the song and artist. Create an application in the
+  [Discord Developer Portal](https://discord.com/developers/applications) and set
+  `DISCORD_CLIENT_ID` in `desktop/src/test/kotlin/app/tubehaus/desktop/DiscordPresenceTest.kt` to its Client ID before starting TubeHaus to enable it.
 - **Comments beside the video** — in a side panel next to the video, which keeps playing.
 - **Calm mode** — no view counts, no Shorts, nothing starts by itself.
 - **Focus switches** — hide thumbnails, comments, Shorts or related videos, and turn off the home
