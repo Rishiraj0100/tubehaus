@@ -15,10 +15,13 @@ import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -76,10 +79,28 @@ private fun String.limitDiscordText(): String =
 class DiscordPresence(private val app: AppState) {
     private val ipc = DiscordIpc()
     private var lastErrorAt = 0L
+    private var presenceJob: Job? = null
 
     fun start() {
         if (!System.getProperty("os.name").startsWith("Windows")) return
 
+        app.scope.launch {
+            app.store.settings.state
+                .map { it.discordRpc }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    presenceJob?.cancelAndJoin()
+                    presenceJob = null
+                    if (enabled) {
+                        presenceJob = app.scope.launch { publishPresence() }
+                    } else {
+                        withContext(NonCancellable + Dispatchers.IO) { ipc.close() }
+                    }
+                }
+        }
+    }
+
+    private suspend fun publishPresence() {
         val playback = app.playback
         val current = combine(
             app.player.state,
@@ -94,24 +115,22 @@ class DiscordPresence(private val app: AppState) {
             }
         }
 
-        app.scope.launch {
-            try {
-                combine(current, retry) { activity, _ -> activity }.collect { activity ->
-                    withContext(Dispatchers.IO) {
-                        try {
-                            ipc.update(DISCORD_CLIENT_ID, activity)
-                        } catch (e: Exception) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastErrorAt >= ERROR_LOG_INTERVAL_MS) {
-                                System.err.println("Discord presence: ${e.message ?: e.javaClass.simpleName}; will retry")
-                                lastErrorAt = now
-                            }
+        try {
+            combine(current, retry) { activity, _ -> activity }.collect { activity ->
+                withContext(Dispatchers.IO) {
+                    try {
+                        ipc.update(DISCORD_CLIENT_ID, activity)
+                    } catch (e: Exception) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastErrorAt >= ERROR_LOG_INTERVAL_MS) {
+                            System.err.println("Discord presence: ${e.message ?: e.javaClass.simpleName}; will retry")
+                            lastErrorAt = now
                         }
                     }
                 }
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) { ipc.close() }
             }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { ipc.close() }
         }
     }
 
