@@ -6,7 +6,6 @@ import app.tubehaus.engine.Video
 import app.tubehaus.ui.AppState
 import app.tubehaus.ui.PlayerState
 import androidx.compose.runtime.snapshotFlow
-import com.sun.jna.Library
 import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.Pointer
@@ -14,8 +13,8 @@ import com.sun.jna.WString
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -30,9 +29,15 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.Closeable
 import java.io.IOException
+import java.net.StandardProtocolFamily
+import java.net.UnixDomainSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.SocketChannel
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.UUID
 import kotlin.math.abs
 
@@ -118,7 +123,7 @@ class DiscordPresence(private val app: AppState) {
     private var presenceJob: Job? = null
 
     fun start() {
-        if (!System.getProperty("os.name").startsWith("Windows")) return
+        if (!System.getProperty("os.name").orEmpty().let { it.startsWith("Windows") || it.startsWith("Linux") || it.startsWith("Mac") }) return
 
         app.scope.launch {
             app.store.settings.state
@@ -182,38 +187,169 @@ class DiscordPresence(private val app: AppState) {
 }
 
 private class DiscordIpc {
-    private interface Kernel32 : StdCallLibrary {
-        fun CreateFileW(
-            fileName: WString,
-            desiredAccess: Int,
-            shareMode: Int,
-            securityAttributes: Pointer?,
-            creationDisposition: Int,
-            flagsAndAttributes: Int,
-            template: Pointer?,
-        ): Pointer
-
-        fun SetNamedPipeHandleState(
-            pipe: Pointer,
-            mode: IntByReference,
-            maxCollectionCount: IntByReference?,
-            collectDataTimeout: IntByReference?,
-        ): Boolean
-
-        fun WriteFile(pipe: Pointer, buffer: Pointer, bytesToWrite: Int, written: IntByReference, overlapped: Pointer?): Boolean
-        fun ReadFile(pipe: Pointer, buffer: Pointer, bytesToRead: Int, read: IntByReference, overlapped: Pointer?): Boolean
-        fun CloseHandle(handle: Pointer): Boolean
+    private interface IpcTransport : Closeable {
+        fun write(packet: ByteArray)
+        fun readExactly(length: Int): ByteArray
     }
 
-    private var kernel: Kernel32? = null
-    private var pipe: Pointer? = null
+    private class WindowsPipeTransport : IpcTransport {
+        private interface Kernel32 : StdCallLibrary {
+            fun CreateFileW(
+                fileName: WString,
+                desiredAccess: Int,
+                shareMode: Int,
+                securityAttributes: Pointer?,
+                creationDisposition: Int,
+                flagsAndAttributes: Int,
+                template: Pointer?,
+            ): Pointer
+
+            fun SetNamedPipeHandleState(
+                pipe: Pointer,
+                mode: IntByReference,
+                maxCollectionCount: IntByReference?,
+                collectDataTimeout: IntByReference?,
+            ): Boolean
+
+            fun WriteFile(pipe: Pointer, buffer: Pointer, bytesToWrite: Int, written: IntByReference, overlapped: Pointer?): Boolean
+            fun ReadFile(pipe: Pointer, buffer: Pointer, bytesToRead: Int, read: IntByReference, overlapped: Pointer?): Boolean
+            fun CloseHandle(handle: Pointer): Boolean
+        }
+
+        private val kernel: Kernel32 = Native.load("kernel32", Kernel32::class.java)
+        private val pipe: Pointer
+
+        init {
+            val invalid = Pointer.createConstant(-1L)
+            val handle = (0..9).asSequence().mapNotNull { index ->
+                val name = WString("\\\\?\\pipe\\discord-ipc-$index")
+                val candidate = kernel.CreateFileW(name, GENERIC_READ or GENERIC_WRITE, 0, null, OPEN_EXISTING, 0, null)
+                candidate.takeUnless { Pointer.nativeValue(it) == Pointer.nativeValue(invalid) }
+            }.firstOrNull() ?: throw IOException("Discord IPC pipe is unavailable")
+
+            val mode = IntByReference(PIPE_NOWAIT)
+            if (!kernel.SetNamedPipeHandleState(handle, mode, null, null)) {
+                kernel.CloseHandle(handle)
+                throw IOException("could not configure Discord IPC")
+            }
+            pipe = handle
+        }
+
+        override fun write(packet: ByteArray) {
+            val data = Memory(packet.size.toLong()).apply { write(0, packet, 0, packet.size) }
+            var offset = 0
+            val deadline = System.nanoTime() + IPC_TIMEOUT_NS
+            while (offset < packet.size) {
+                val written = IntByReference()
+                val ok = kernel.WriteFile(pipe, data.share(offset.toLong()), packet.size - offset, written, null)
+                if (ok && written.value > 0) {
+                    offset += written.value
+                } else {
+                    if (System.nanoTime() >= deadline) throw IOException("timed out writing to Discord IPC")
+                    Thread.sleep(10)
+                }
+            }
+        }
+
+        override fun readExactly(length: Int): ByteArray {
+            val data = Memory(length.coerceAtLeast(1).toLong())
+            var offset = 0
+            val deadline = System.nanoTime() + IPC_TIMEOUT_NS
+            while (offset < length) {
+                val read = IntByReference()
+                val ok = kernel.ReadFile(pipe, data.share(offset.toLong()), length - offset, read, null)
+                if (ok && read.value > 0) {
+                    offset += read.value
+                } else {
+                    if (System.nanoTime() >= deadline) throw IOException("timed out waiting for Discord IPC")
+                    Thread.sleep(10)
+                }
+            }
+            return data.getByteArray(0, length)
+        }
+
+        override fun close() {
+            kernel.CloseHandle(pipe)
+        }
+    }
+
+    private class UnixSocketTransport : IpcTransport {
+        private val channel: SocketChannel
+
+        init {
+            val socketPath = findSocketPath() ?: throw IOException("Discord IPC socket is unavailable")
+            val opened = SocketChannel.open(StandardProtocolFamily.UNIX)
+            try {
+                opened.connect(UnixDomainSocketAddress.of(socketPath))
+            } catch (e: Exception) {
+                runCatching { opened.close() }
+                throw IOException("could not connect to Discord IPC socket", e)
+            }
+            channel = opened
+        }
+
+        override fun write(packet: ByteArray) {
+            val buffer = ByteBuffer.wrap(packet)
+            while (buffer.hasRemaining()) {
+                if (channel.write(buffer) <= 0) {
+                    throw IOException("failed writing to Discord IPC socket")
+                }
+            }
+        }
+
+        override fun readExactly(length: Int): ByteArray {
+            val buffer = ByteBuffer.allocate(length)
+            while (buffer.hasRemaining()) {
+                if (channel.read(buffer) < 0) {
+                    throw IOException("Discord IPC socket closed unexpectedly")
+                }
+            }
+            return buffer.array()
+        }
+
+        override fun close() {
+            runCatching { channel.close() }
+        }
+
+        private fun findSocketPath(): Path? {
+            val runtimeDirs = listOfNotNull(
+                System.getenv("XDG_RUNTIME_DIR"),
+                System.getenv("TMPDIR"),
+                System.getenv("TMP"),
+                System.getenv("TEMP"),
+                "/tmp",
+            ).distinct()
+
+            val subDirs = listOf(
+                "",
+                "app/com.discordapp.Discord",
+                "app/com.discordapp.DiscordCanary",
+                "app/com.discordapp.DiscordPTB",
+                "snap.discord",
+                "snap.discord-canary",
+            )
+
+            for (base in runtimeDirs) {
+                for (sub in subDirs) {
+                    val dir = if (sub.isEmpty()) Path.of(base) else Path.of(base, sub)
+                    for (index in 0..9) {
+                        val candidate = dir.resolve("discord-ipc-$index")
+                        if (Files.exists(candidate)) return candidate
+                    }
+                }
+            }
+            return null
+        }
+    }
+
+    private var transport: IpcTransport? = null
     private var lastActivity: DiscordActivity? = null
 
     @Synchronized
     fun update(clientId: String, activity: DiscordActivity?) {
-        if (activity == null && pipe == null) return
+        if (activity == null && transport == null) return
         try {
-            if (pipe == null) connect(clientId)
+            if (transport == null) connect(clientId)
             if (activity == lastActivity) return
             sendFrame(OP_FRAME, activityPayload(activity))
             readFrame()
@@ -226,7 +362,7 @@ private class DiscordIpc {
 
     @Synchronized
     fun close() {
-        if (pipe != null && lastActivity != null) {
+        if (transport != null && lastActivity != null) {
             try {
                 sendFrame(OP_FRAME, activityPayload(null))
                 readFrame()
@@ -238,16 +374,10 @@ private class DiscordIpc {
     }
 
     private fun connect(clientId: String) {
-        val k = kernel ?: Native.load("kernel32", Kernel32::class.java).also { kernel = it }
-        val invalid = Pointer.createConstant(-1L)
-        val handle = (0..9).asSequence().mapNotNull { index ->
-            val name = WString("\\\\?\\pipe\\discord-ipc-$index")
-            val candidate = k.CreateFileW(name, GENERIC_READ or GENERIC_WRITE, 0, null, OPEN_EXISTING, 0, null)
-            candidate.takeUnless { Pointer.nativeValue(it) == Pointer.nativeValue(invalid) }
-        }.firstOrNull() ?: throw IOException("Discord IPC pipe is unavailable")
-        pipe = handle
-        val mode = IntByReference(PIPE_NOWAIT)
-        if (!k.SetNamedPipeHandleState(handle, mode, null, null)) throw IOException("could not configure Discord IPC")
+        val isWindows = System.getProperty("os.name").orEmpty().startsWith("Windows")
+        val conn = if (isWindows) WindowsPipeTransport() else UnixSocketTransport()
+        transport = conn
+
         val hello = buildJsonObject {
             put("v", 1)
             put("client_id", clientId)
@@ -284,53 +414,26 @@ private class DiscordIpc {
     }.toString()
 
     private fun sendFrame(opcode: Int, payload: String) {
+        val conn = transport ?: throw IOException("Discord IPC is not connected")
         val body = payload.toByteArray(Charsets.UTF_8)
         val packet = ByteBuffer.allocate(8 + body.size).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(opcode).putInt(body.size).put(body).array()
-        val data = Memory(packet.size.toLong()).apply { write(0, packet, 0, packet.size) }
-        var offset = 0
-        val deadline = System.nanoTime() + IPC_TIMEOUT_NS
-        while (offset < packet.size) {
-            val written = IntByReference()
-            val ok = kernel!!.WriteFile(pipe!!, data.share(offset.toLong()), packet.size - offset, written, null)
-            if (ok && written.value > 0) {
-                offset += written.value
-            } else {
-                if (System.nanoTime() >= deadline) throw IOException("timed out writing to Discord IPC")
-                Thread.sleep(10)
-            }
-        }
+        conn.write(packet)
     }
 
     private fun readFrame(): Pair<Int, String> {
-        val header = readExactly(8)
+        val conn = transport ?: throw IOException("Discord IPC is not connected")
+        val header = conn.readExactly(8)
         val bytes = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
         val opcode = bytes.int
         val length = bytes.int
         if (length !in 0..MAX_FRAME_SIZE) throw IOException("invalid Discord IPC frame length")
-        return opcode to readExactly(length).toString(Charsets.UTF_8)
-    }
-
-    private fun readExactly(length: Int): ByteArray {
-        val data = Memory(length.coerceAtLeast(1).toLong())
-        var offset = 0
-        val deadline = System.nanoTime() + IPC_TIMEOUT_NS
-        while (offset < length) {
-            val read = IntByReference()
-            val ok = kernel!!.ReadFile(pipe!!, data.share(offset.toLong()), length - offset, read, null)
-            if (ok && read.value > 0) {
-                offset += read.value
-            } else {
-                if (System.nanoTime() >= deadline) throw IOException("timed out waiting for Discord IPC")
-                Thread.sleep(10)
-            }
-        }
-        return data.getByteArray(0, length)
+        return opcode to conn.readExactly(length).toString(Charsets.UTF_8)
     }
 
     private fun disconnect() {
-        pipe?.let { kernel?.CloseHandle(it) }
-        pipe = null
+        runCatching { transport?.close() }
+        transport = null
         lastActivity = null
     }
 

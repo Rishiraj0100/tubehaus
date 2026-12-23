@@ -925,7 +925,7 @@ private fun SettingsRows(
         if (app.platform.hasTray) r.row("system", tr("New video notifications") + " notification upload subscriptions alert tray") {
             Toggle(tr("New video notifications"), tr("While TubeHaus is in the tray or in the background, a notification when a channel you follow uploads"), s.uploadAlerts) { b -> set { it.copy(uploadAlerts = b) } }
         }
-        if (System.getProperty("os.name").startsWith("Windows")) r.row("system", tr("Discord Rich Presence") + " discord rpc activity game status watch listen playing") {
+        if (System.getProperty("os.name").orEmpty().let { it.startsWith("Windows") || it.startsWith("Linux") || it.startsWith("Mac") } && !System.getProperty("java.vendor").orEmpty().contains("Android", ignoreCase = true)) r.row("system", tr("Discord Rich Presence") + " discord rpc activity game status watch listen playing") {
             Toggle(tr("Discord Rich Presence"), tr("Share what you're watching or listening to with Discord"), s.discordRpc) { b -> set { it.copy(discordRpc = b) } }
         }
         if (app.platform.canStayOnTop) r.row("system", tr("Always on top") + " window top over pin float") {
