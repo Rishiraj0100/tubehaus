@@ -56,15 +56,22 @@ internal data class DiscordActivity(
     val endSec: Long? = null,
 )
 
+private const val PAUSE_CLEAR_MS = 120_000L // 2 minutes
+
 internal fun discordActivity(
     player: PlayerState,
     video: Video?,
     song: Song?,
     details: Details?,
     previous: DiscordActivity? = null,
+    pausedSinceMs: Long? = null,
     nowMs: Long = System.currentTimeMillis(),
 ): DiscordActivity? {
     if (video == null && song == null) return null
+    if (!player.playing && pausedSinceMs != null && nowMs - pausedSinceMs > PAUSE_CLEAR_MS) {
+        return null
+    }
+
     val title = song?.title ?: details?.title?.ifEmpty { null } ?: video?.title.orEmpty()
     val by = song?.artist ?: details?.author?.ifEmpty { null } ?: video?.author.orEmpty()
     val state = listOfNotNull(by.ifEmpty { null }, if (player.playing) null else "Paused")
@@ -144,19 +151,37 @@ class DiscordPresence(private val app: AppState) {
     private suspend fun publishPresence() {
         val playback = app.playback
         var lastActivity: DiscordActivity? = null
-        val current = combine(
-            app.player.state,
-            snapshotFlow { PlaybackSnapshot(playback.video, playback.song, playback.details) },
-        ) { player, now ->
-            discordActivity(player, now.video, now.song, now.details, previous = lastActivity)
-                .also { lastActivity = it }
-        }.distinctUntilChanged()
+        var pausedSinceMs: Long? = null
 
         val retry = flow {
             while (true) {
                 emit(Unit)
                 delay(RETRY_MS)
             }
+        }
+
+        val current = combine(
+            app.player.state,
+            snapshotFlow { PlaybackSnapshot(playback.video, playback.song, playback.details) },
+            retry,
+        ) { player, now, _ ->
+            val hasMedia = now.video != null || now.song != null
+            val nowMs = System.currentTimeMillis()
+            pausedSinceMs = when {
+                !hasMedia || player.playing -> null
+                pausedSinceMs != null -> pausedSinceMs
+                else -> nowMs
+            }
+
+            discordActivity(
+                player = player,
+                video = now.video,
+                song = now.song,
+                details = now.details,
+                previous = lastActivity,
+                pausedSinceMs = pausedSinceMs,
+                nowMs = nowMs,
+            ).also { lastActivity = it }
         }
 
         try {
