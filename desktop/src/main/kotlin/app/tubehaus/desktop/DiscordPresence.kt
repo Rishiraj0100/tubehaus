@@ -185,15 +185,20 @@ class DiscordPresence(private val app: AppState) {
         }
 
         try {
-            combine(current, retry) { activity, _ -> activity }.collect { activity ->
+            current.collect { activity ->
                 withContext(Dispatchers.IO) {
-                    try {
-                        ipc.update(DISCORD_CLIENT_ID, activity)
-                    } catch (e: Exception) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastErrorAt >= ERROR_LOG_INTERVAL_MS) {
-                            System.err.println("Discord presence: ${e.message ?: e.javaClass.simpleName}; will retry")
-                            lastErrorAt = now
+                    if (activity == null) {
+                        runCatching { ipc.update(DISCORD_CLIENT_ID, null) }
+                        ipc.close()
+                    } else {
+                        try {
+                            ipc.update(DISCORD_CLIENT_ID, activity)
+                        } catch (e: Exception) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastErrorAt >= ERROR_LOG_INTERVAL_MS) {
+                                System.err.println("Discord presence: ${e.message ?: e.javaClass.simpleName}; will retry")
+                                lastErrorAt = now
+                            }
                         }
                     }
                 }
